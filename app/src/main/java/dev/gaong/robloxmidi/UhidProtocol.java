@@ -6,16 +6,6 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.Collection;
 
-/**
- * Independently implemented Linux UHID event serializer.
- *
- * Layout comes from the published Linux uapi linux/uhid.h:
- * uhid_event.type is a native-endian u32, followed by a packed union.
- * Short UHID events are explicitly zero-padded by the Linux kernel.
- *
- * The HID report is a standard 8-byte boot-style keyboard report:
- * modifier bitmap, reserved, and six simultaneous key usages.
- */
 public final class UhidProtocol {
     private UhidProtocol() {}
 
@@ -25,6 +15,10 @@ public final class UhidProtocol {
     public static final int BOOT_KEY_SLOTS = 6;
     public static final int BUS_USB = 0x03;
     public static final int BUS_VIRTUAL = 0x06;
+
+    public static final int MOD_NONE = 0x00;
+    public static final int MOD_CTRL = 0x01;
+    public static final int MOD_SHIFT = 0x02;
 
     private static final byte[] REPORT_DESCRIPTOR = {
             0x05, 0x01, 0x09, 0x06, (byte)0xA1, 0x01,
@@ -45,12 +39,6 @@ public final class UhidProtocol {
                 .order(ByteOrder.nativeOrder()).putInt(type);
     }
 
-    /**
-     * struct uhid_create2_req:
-     * name[128], phys[64], uniq[64], rd_size:u16, bus:u16,
-     * vendor/product/version/country:u32 each, rd_data[...] .
-     * The header is exactly 276 bytes; the kernel zero-fills the rest.
-     */
     public static byte[] create2(String deviceName) {
         return create2(deviceName, BUS_USB);
     }
@@ -65,14 +53,14 @@ public final class UhidProtocol {
         byte[] field = new byte[128];
         System.arraycopy(name, 0, field, 0, name.length);
         bb.put(field);
-        bb.put(new byte[64]); // phys
-        bb.put(new byte[64]); // uniq
+        bb.put(new byte[64]);
+        bb.put(new byte[64]);
         bb.putShort((short)REPORT_DESCRIPTOR.length);
-        bb.putShort((short)bus);    // USB (3) or Linux virtual (6), selectable by user
-        bb.putInt(0x1234);         // synthetic vendor ID, not a real device claim
-        bb.putInt(0x484D);         // product "HM"
-        bb.putInt(1);              // version
-        bb.putInt(0);              // country
+        bb.putShort((short)bus);
+        bb.putInt(0x1234);
+        bb.putInt(0x484D);
+        bb.putInt(1);
+        bb.putInt(0);
         bb.put(REPORT_DESCRIPTOR);
         return bb.array();
     }
@@ -89,11 +77,11 @@ public final class UhidProtocol {
         return event(UHID_DESTROY, 0).array();
     }
 
-    public static byte[] keyboardReport(boolean shifted, Collection<Integer> usages) {
+    public static byte[] keyboardReport(int modifier, Collection<Integer> usages) {
         if (usages.size() > BOOT_KEY_SLOTS)
             throw new IllegalArgumentException("Maximum 6 keys per virtual keyboard");
         byte[] r = new byte[8];
-        if (shifted && !usages.isEmpty()) r[0] = 0x02; // Left Shift
+        if (!usages.isEmpty()) r[0] = (byte)modifier;
         int offset = 2;
         for (int usage : usages) {
             if (usage <= 0 || usage > 0x65)
@@ -103,7 +91,6 @@ public final class UhidProtocol {
         return r;
     }
 
-    /** Android KeyEvent code -> USB HID keyboard-page usage ID. */
     public static int keyUsage(int androidCode) {
         if (androidCode >= KeyEvent.KEYCODE_A && androidCode <= KeyEvent.KEYCODE_Z)
             return 0x04 + androidCode - KeyEvent.KEYCODE_A;
