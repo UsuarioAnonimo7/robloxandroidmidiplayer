@@ -6,28 +6,18 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/**
- * A pure-Java model of USB HID keyboard rollover and modifier constraints.
- *
- * QWERTY piano games mostly react to new KeyDown events, so if one keyboard
- * runs out of slots or needs the opposite Shift modifier, a fresh chord gets
- * a new key-down after an explicit release report rather than stopping playback.
- *
- * The policy is intentionally independent of Android and /dev/uhid so it can
- * be regression-tested against the dense-chord crash.
- */
 public final class UhidKeyState {
     private static final class Hold {
         final int token;
         final int usage;
-        final boolean shift;
+        final int modifier;
         final int device;
         int references = 1;
 
-        Hold(int token, int usage, boolean shift, int device) {
+        Hold(int token, int usage, int modifier, int device) {
             this.token = token;
             this.usage = usage;
-            this.shift = shift;
+            this.modifier = modifier;
             this.device = device;
         }
     }
@@ -69,30 +59,25 @@ public final class UhidKeyState {
     public synchronized long keyDowns() { return keyDowns; }
     public synchronized long ignoredReleases() { return ignoredReleases; }
 
-    private static int token(int usage, boolean shift) {
-        return (usage << 1) | (shift ? 1 : 0);
+    private static int token(int usage, int modifier) {
+        return (usage << 4) | (modifier & 0x0F);
     }
 
     private static byte[] report(LinkedHashMap<Integer, Hold> keys) {
         ArrayList<Integer> usages = new ArrayList<>(keys.size());
-        boolean shift = false;
+        int mod = UhidProtocol.MOD_NONE;
         for (Hold h : keys.values()) {
-            shift = h.shift;
+            mod = h.modifier;
             usages.add(h.usage);
         }
-        return UhidProtocol.keyboardReport(shift, usages);
+        return UhidProtocol.keyboardReport(mod, usages);
     }
 
-    /**
-     * Returns an HID report transition; "releasePrevious" explicitly sends
-     * the all-zero report before any incompatible chord or rollover.
-     * No ordinary dense chord causes a fatal false return.
-     */
-    public synchronized Change change(int usage, boolean down, boolean shift) {
+    public synchronized Change change(int usage, boolean down, int modifier) {
         if (usage <= 0 || usage > 0x65)
             throw new IllegalArgumentException("Unsupported HID usage: " + usage);
 
-        int key = token(usage, shift);
+        int key = token(usage, modifier);
         Hold active = held.get(key);
 
         if (!down) {
@@ -119,7 +104,7 @@ public final class UhidKeyState {
             LinkedHashMap<Integer, Hold> keyboard = devices.get(i);
             if (keyboard.size() >= UhidProtocol.BOOT_KEY_SLOTS) continue;
             if (!keyboard.isEmpty() &&
-                    keyboard.values().iterator().next().shift != shift) continue;
+                    keyboard.values().iterator().next().modifier != modifier) continue;
 
             boolean sameUsage = false;
             for (Hold candidate : keyboard.values()) {
@@ -138,8 +123,6 @@ public final class UhidKeyState {
         boolean release = false;
         int reclaimed = 0;
         if (chosen < 0) {
-            // All keyboards are occupied or require a conflicting modifier.
-            // Reclaim the device with the fewest held keys, minimizing loss.
             chosen = 0;
             for (int i = 1; i < devices.size(); i++) {
                 if (devices.get(i).size() < devices.get(chosen).size()) chosen = i;
@@ -154,7 +137,7 @@ public final class UhidKeyState {
         }
 
         LinkedHashMap<Integer, Hold> target = devices.get(chosen);
-        Hold fresh = new Hold(key, usage, shift, chosen);
+        Hold fresh = new Hold(key, usage, modifier, chosen);
         target.put(key, fresh);
         held.put(key, fresh);
         return new Change(chosen, report(target), release, reclaimed);
