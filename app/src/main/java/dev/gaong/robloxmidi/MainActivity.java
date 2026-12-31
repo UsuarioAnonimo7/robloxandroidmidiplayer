@@ -429,4 +429,199 @@ public final class MainActivity extends Activity implements
             }
         } catch (Exception ignored) { }
         return uri.getLastPathSegment();
+    }    private void refreshLibraryList() {
+        libraryContainer.removeAllViews();
+        File dir = new File(getFilesDir(), "saved_midis");
+        File[] files = dir.exists() ? dir.listFiles() : null;
+        if (files == null || files.length == 0) {
+            TextView empty = new TextView(this);
+            empty.setText("Nenhuma música salva ainda. Toque em '+ Salvar Músicas (.mid)' para importar suas partituras.");
+            empty.setTextColor(Color.parseColor("#9AA5CE"));
+            empty.setTextSize(12);
+            empty.setPadding(0, dp(6), 0, dp(6));
+            libraryContainer.addView(empty);
+            return;
+        }
+
+        List<File> list = new ArrayList<>(Arrays.asList(files));
+        Collections.sort(list, new Comparator<File>() {
+            @Override public int compare(File a, File b) {
+                return a.getName().compareToIgnoreCase(b.getName());
+            }
+        });
+
+        for (final File f : list) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(10), dp(10), dp(10), dp(10));
+            row.setBackground(rounded(Color.parseColor("#161B2E"), dp(10), Color.parseColor("#2A3454")));
+            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            rLp.topMargin = dp(6);
+            row.setLayoutParams(rLp);
+
+            TextView nameView = new TextView(this);
+            nameView.setText("🎵 " + f.getName());
+            nameView.setTextColor(Color.WHITE);
+            nameView.setTextSize(13);
+            nameView.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { loadSavedSong(f); }
+            });
+            row.addView(nameView, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView delBtn = chipButton("✕", "#7F1D1D");
+            delBtn.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { confirmDelete(f); }
+            });
+            row.addView(delBtn);
+
+            libraryContainer.addView(row);
+        }
     }
+
+    private void confirmDelete(final File f) {
+        new AlertDialog.Builder(this)
+                .setTitle("Remover música")
+                .setMessage("Deseja excluir '" + f.getName() + "' da biblioteca?")
+                .setPositiveButton("Excluir", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        f.delete();
+                        refreshLibraryList();
+                    }
+                })
+                .setNegativeButton("Cancelar", null)
+                .show();
+    }
+
+    private void loadSavedSong(File f) {
+        try {
+            MidiParser.Song song = MidiParser.parse(this, Uri.fromFile(f));
+            controller.load(song);
+            toast("Carregada: " + song.title);
+            refreshUi();
+        } catch (Exception e) {
+            toast("Erro ao ler arquivo MIDI: " + e.getMessage());
+        }
+    }
+
+    private void refreshUi() {
+        boolean ready = bridge != null && bridge.isReady();
+        if (ready) {
+            statusBadge.setText("Status: Conectado e Pronto (88 Teclas)");
+            statusBadge.setTextColor(Color.parseColor("#4ADE80"));
+            connectBtn.setText("✓ Teclado Virtual Ativo");
+        } else {
+            statusBadge.setText("Status: Desconectado (" + (bridge == null ? "" : bridge.getStatus()) + ")");
+            statusBadge.setTextColor(Color.parseColor("#FBBF24"));
+            connectBtn.setText("🔌 Conectar Teclado Virtual (Shizuku)");
+        }
+
+        String title = controller.getTitle();
+        songTitle.setText(title.isEmpty() ? "Nenhuma música selecionada" : title);
+        boolean playing = controller.getState() == PlayerController.State.PLAYING;
+        playBtn.setText(playing ? "⏸ Pausar" : "▶ Tocar");
+        speedText.setText(String.format(Locale.US, "%.2fx", controller.getSpeed()));
+
+        boolean sus = controller.getSustain();
+        sustainBtn.setText(sus ? "Pedal: ON" : "Pedal: OFF");
+        sustainBtn.setBackground(rounded(Color.parseColor(sus ? "#166534" : "#374151"), dp(8), 0));
+
+        boolean fold = controller.getFold();
+        foldBtn.setText(fold ? "Dobrar 61" : "88 Teclas");
+        foldBtn.setBackground(rounded(Color.parseColor(fold ? "#374151" : "#1D4ED8"), dp(8), 0));
+
+        boolean tap = controller.getTapMode();
+        tapModeBtn.setText(tap ? "Toque Curto" : "Modo Fiel");
+        tapModeBtn.setBackground(rounded(Color.parseColor(tap ? "#374151" : "#1D4ED8"), dp(8), 0));
+
+        if (overlayBound && overlayService != null) overlayService.refreshFromController();
+    }
+
+    @Override public void onStateChanged(PlayerController.State state, String title) { refreshUi(); }
+
+    @Override public void onProgress(long positionMs, long durationMs) {
+        if (!userSeeking) {
+            timeText.setText(formatMs(positionMs) + " / " + formatMs(durationMs));
+            seekBar.setProgress(durationMs > 0 ? (int)((positionMs * 1000L) / durationMs) : 0);
+        }
+        if (overlayBound && overlayService != null) overlayService.updateProgress(positionMs, durationMs);
+    }
+
+    @Override public void onStopped(String reason) {
+        if (reason != null && !reason.isEmpty()) toast(reason);
+        refreshUi();
+    }
+
+    @Override public void onBinderReceived() { refreshUi(); }
+    @Override public void onBinderDead() { refreshUi(); }
+    @Override public void onRequestPermissionResult(int requestCode, int grantResult) {
+        if (requestCode == REQ_SHIZUKU && grantResult == PackageManager.PERMISSION_GRANTED) {
+            handleConnectClick();
+        }
+    }
+
+    private LinearLayout cardBox() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(14), dp(14), dp(14), dp(14));
+        box.setBackground(rounded(Color.parseColor("#121726"), dp(14), Color.parseColor("#252E4A")));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(12);
+        box.setLayoutParams(lp);
+        return box;
+    }
+
+    private TextView primaryButton(String text, String colorHex) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(Color.WHITE);
+        tv.setTextSize(14);
+        tv.setTypeface(null, Typeface.BOLD);
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(dp(14), dp(12), dp(14), dp(12));
+        tv.setBackground(rounded(Color.parseColor(colorHex), dp(10), 0));
+        return tv;
+    }
+
+    private TextView chipButton(String text, String colorHex) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(Color.WHITE);
+        tv.setTextSize(12);
+        tv.setTypeface(null, Typeface.BOLD);
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(dp(10), dp(8), dp(10), dp(8));
+        tv.setBackground(rounded(Color.parseColor(colorHex), dp(8), 0));
+        return tv;
+    }
+
+    private View spacer(int widthDp) {
+        View v = new View(this);
+        v.setLayoutParams(new LinearLayout.LayoutParams(dp(widthDp), 1));
+        return v;
+    }
+
+    private GradientDrawable rounded(int fill, int radius, int stroke) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fill);
+        d.setCornerRadius(radius);
+        if (stroke != 0) d.setStroke(dp(1), stroke);
+        return d;
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private static String formatMs(long ms) {
+        long sec = Math.max(0, ms) / 1000L;
+        return String.format(Locale.US, "%02d:%02d", sec / 60L, sec % 60L);
+    }
+
+    private void toast(String msg) {
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+    }
+}
+
