@@ -1,292 +1,135 @@
 package dev.gaong.robloxmidi;
 
-import android.os.Handler;
-import android.os.Looper;
-import android.os.SystemClock;
+import android.content.Context;
 import android.view.KeyEvent;
-
-import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 
 public final class PlayerController {
-    public interface Listener {
-        void onStateChanged(State state, String title);
-        void onProgress(long positionMs, long durationMs);
-        void onStopped(String reason);
+    private static PlayerController instance;
+    public static synchronized PlayerController get(Context c) {
+        if (instance == null) instance = new PlayerController(c.getApplicationContext());
+        return instance;
     }
 
-    public enum State { EMPTY, READY, PLAYING, PAUSED }
-
-    private final Handler main = new Handler(Looper.getMainLooper());
     private final InputBridge bridge;
-    private final Listener listener;
-    private final Object lock = new Object();
+    private final KeyboardPulseEmitter pulses;
+    private volatile boolean tapMode = false;
+    private volatile int tapDurationMs = 40;
+    private volatile long runGeneration;
+    private final Object mutex = new Object();
+    private volatile PianoLayout layout = new PianoLayout(PianoLayout.DEFAULT);
+    private volatile MidiParser.Song song;
+    private volatile String filename = "Nenhuma música selecionada";
+    private volatile boolean fold = false;
+    private volatile boolean sustain = true;
+    private volatile int transpose = 0;
+    private volatile double speed = 1.0;
+    private volatile boolean playing, paused;
+    private volatile long positionUs;
+    private volatile String error = "";
+    private volatile String lastWarning = "";
+    private volatile String playbackState = "Pronto";
+    private volatile long requestedKeyDowns;
+    private volatile long deliveredKeyDowns;
+    private volatile long skippedKeyDowns;
+    private volatile long lastStopUs;
+    private Thread worker;
+    private int index;
+    private long anchorNs;
+    private long anchorUs;
 
-    private MidiParser.Song song;
-    private PianoLayout layout = new PianoLayout(PianoLayout.DEFAULT);
-    private boolean fold = false;
-    private boolean sustain = true;
-    private boolean tapMode = false;
-    private int tapHoldMs = 35;
-    private float speed = 1.0f;
-    private State state = State.EMPTY;
-    private long pausedAtMs;
-    private long seekToMs = -1;
-    private volatile int runId;
-
-    private final Map<Integer, StrokeKey> held = new HashMap<>();
-
-    private static final class StrokeKey {
-        final int effectiveCode;
-        final boolean shift;
-        int refs = 1;
-        StrokeKey(int effectiveCode, boolean shift) {
-            this.effectiveCode = effectiveCode;
-            this.shift = shift;
+    private PlayerController(Context c) { bridge = InputBridge.get(c); pulses = new KeyboardPulseEmitter(bridge); }
+    public String filename() { return filename; }
+    public boolean hasSong() { return song != null; }
+    public boolean isPlaying() { return playing && !paused; }
+    public boolean isPaused() { return paused && playing; }
+    public double speed() { return speed; }
+    public int transpose() { return transpose; }
+    public boolean fold() { return fold; }
+    public boolean sustain() { return sustain; }
+    public boolean tapMode() { return tapMode; }
+    public int tapDurationMs() { return tapDurationMs; }
+    public void setTapMode(boolean value) { stop(); tapMode = value; }
+    public void setTapDurationMs(int ms) { tapDurationMs = Math.max(20, Math.min(150, ms)); }
+    public String error() { return error; }
+    public String warning() { return lastWarning; }
+    public String playbackState() { return playbackState; }
+    public long requestedKeyDowns() { return requestedKeyDowns; }
+    public long deliveredKeyDowns() { return deliveredKeyDowns; }
+    public long skippedKeyDowns() { return skippedKeyDowns; }
+    public long lastStopUs() { return lastStopUs; }
+    public String playbackSummary() { return playbackState + " | Notas " + deliveredKeyDowns + "/" + requestedKeyDowns + (skippedKeyDowns > 0 ? " | Ignoradas " + skippedKeyDowns : "") + (pulses.releaseFailures() > 0 ? " | Falha soltura " + pulses.releaseFailures() : ""); }
+    public String playbackDiagnostics() { return "Estado=" + playbackState + "\nPosição=" + pretty(positionUs()) + " / " + pretty(durationUs()) + "\nMIDI=" + filename + "\nNotas=" + deliveredKeyDowns + "/" + requestedKeyDowns + "\nAviso=" + lastWarning + "\nErro=" + error + "\n"; }
+    public int notes() { return song == null ? 0 : song.noteCount; }
+    public long durationUs() { return song == null ? 0 : song.durationUs; }
+    public long positionUs() { synchronized (mutex) { if (playing && !paused) return Math.min(durationUs(), clockPositionLocked()); return positionUs; } }
+    public PianoLayout.Stroke stroke(int note) { return layout.forNote(note + transpose, fold); }
+    public void setSong(MidiParser.Song value, String name) {
+        stop();
+        synchronized (mutex) { song = value; filename = name; positionUs = 0; index = 0; error = ""; lastWarning = ""; playbackState = "MIDI Carregado"; requestedKeyDowns = 0; deliveredKeyDowns = 0; skippedKeyDowns = 0; lastStopUs = 0; }
+    }
+    public void setLayout(String keys) { layout = new PianoLayout(keys); stop(); }
+    public void setFold(boolean value) { fold = value; }
+    public void setSustain(boolean value) { sustain = value; }
+    public void setTranspose(int semitones) { transpose = Math.max(-24, Math.min(24, semitones)); }
+    public void setSpeed(double factor) { synchronized (mutex) { if (playing && !paused) { anchorUs = clockPositionLocked(); anchorNs = System.nanoTime(); } speed = Math.max(0.25, Math.min(3, factor)); } }
+    private long clockPositionLocked() { return anchorUs + (long)((System.nanoTime() - anchorNs) * speed / 1000.0); }
+    private int findIndex(List<MidiParser.Event> events, long at) { int lo = 0, hi = events.size(); while (lo < hi) { int mid = (lo + hi) >>> 1; if (events.get(mid).us < at) lo = mid + 1; else hi = mid; } return lo; }
+    public void seek(long micros) { synchronized (mutex) { positionUs = Math.max(0, Math.min(durationUs(), micros)); if (song != null) index = findIndex(song.events, positionUs); anchorUs = positionUs; anchorNs = System.nanoTime(); } pulses.clear(); }
+    public void togglePlay() { if (!playing || (positionUs >= durationUs() && durationUs() > 0)) play(); else if (paused) resume(); else pause(); }
+    public void play() {
+        synchronized (mutex) {
+            if (song == null) { error = "Selecione uma música MIDI primeiro"; playbackState = "Aguardando MIDI"; return; }
+            if (!bridge.isReady()) { error = "Teclado virtual Shizuku desconectado"; playbackState = "Sem conexão"; return; }
+            if (playing) { resume(); return; }
+            error = ""; lastWarning = ""; playbackState = "Tocando"; requestedKeyDowns = 0; deliveredKeyDowns = 0; skippedKeyDowns = 0; lastStopUs = 0; pulses.resetDiagnostics();
+            if (positionUs >= song.durationUs) positionUs = 0;
+            index = findIndex(song.events, positionUs); playing = true; paused = false; anchorUs = positionUs; anchorNs = System.nanoTime();
+            long generation = ++runGeneration; worker = new Thread(() -> runPlayer(generation), "midi-scheduler"); worker.start();
         }
     }
-
-    public PlayerController(InputBridge bridge, Listener listener) {
-        this.bridge = bridge;
-        this.listener = listener;
-    }
-
-    public synchronized void load(MidiParser.Song newSong) {
-        stopInternal("Carregando nova música", false);
-        this.song = newSong;
-        this.pausedAtMs = 0;
-        this.seekToMs = -1;
-        this.state = newSong == null ? State.EMPTY : State.READY;
-        notifyState();
-        notifyProgress(0);
-    }
-
-    public synchronized void setLayout(PianoLayout newLayout) {
-        if (newLayout != null) this.layout = newLayout;
-    }
-
-    public synchronized void setFold(boolean fold) { this.fold = fold; }
-    public synchronized boolean getFold() { return fold; }
-
-    public synchronized void setSustain(boolean sustain) {
-        this.sustain = sustain;
-        if (!sustain) bridge.sendKey(KeyEvent.KEYCODE_SPACE, false, false);
-    }
-    public synchronized boolean getSustain() { return sustain; }
-
-    public synchronized void setTapMode(boolean tapMode) { this.tapMode = tapMode; }
-    public synchronized boolean getTapMode() { return tapMode; }
-
-    public synchronized void setTapHoldMs(int ms) {
-        this.tapHoldMs = Math.max(15, Math.min(200, ms));
-    }
-    public synchronized int getTapHoldMs() { return tapHoldMs; }
-
-    public synchronized void setSpeed(float newSpeed) {
-        newSpeed = Math.max(0.25f, Math.min(2.0f, newSpeed));
-        if (state == State.PLAYING) seekToMs = currentPositionMs();
-        this.speed = newSpeed;
-    }
-    public synchronized float getSpeed() { return speed; }
-
-    public synchronized State getState() { return state; }
-    public synchronized String getTitle() { return song == null ? "" : song.title; }
-    public synchronized long getDurationMs() { return song == null ? 0 : song.durationMs; }
-
-    public synchronized long currentPositionMs() {
-        if (song == null) return 0;
-        return Math.min(song.durationMs, Math.max(0, pausedAtMs));
-    }
-
-    public synchronized void play() {
-        if (song == null) return;
-        if (state == State.PLAYING) return;
-        if (pausedAtMs >= song.durationMs) pausedAtMs = 0;
-        state = State.PLAYING;
-        int id = ++runId;
-        notifyState();
-        Thread t = new Thread(() -> runLoop(id, pausedAtMs), "MidiPlayback");
-        t.start();
-    }
-
-    public synchronized void pause() {
-        if (state != State.PLAYING) return;
-        runId++;
-        state = State.PAUSED;
-        releaseAllHeld();
-        notifyState();
-    }
-
-    public synchronized void stop() {
-        stopInternal(null, true);
-    }
-
-    public synchronized void seek(long positionMs) {
-        if (song == null) return;
-        long clamped = Math.max(0, Math.min(song.durationMs, positionMs));
-        pausedAtMs = clamped;
-        if (state == State.PLAYING) {
-            seekToMs = clamped;
-        } else {
-            notifyProgress(clamped);
+    public void pause() { synchronized (mutex) { if (!playing || paused) return; positionUs = clockPositionLocked(); paused = true; playbackState = "Pausado"; } pulses.clear(); }
+    private void resume() { synchronized (mutex) { if (!playing) return; anchorUs = positionUs; anchorNs = System.nanoTime(); paused = false; playbackState = "Tocando"; mutex.notifyAll(); } }
+    public void onInputDisconnected(String reason) {
+        Thread old;
+        synchronized (mutex) {
+            if (!playing) return;
+            if (!paused) positionUs = Math.min(durationUs(), Math.max(0, clockPositionLocked()));
+            lastStopUs = positionUs; playing = false; paused = false; runGeneration++; playbackState = "Teclado desconectado"; error = "Conexão perdida em " + pretty(positionUs) + ": " + reason; lastWarning = "Reconecte o teclado e toque em ▶"; old = worker; worker = null; mutex.notifyAll();
         }
+        if (old != null) old.interrupt(); pulses.clear();
     }
-    private synchronized void stopInternal(String reason, boolean notify) {
-        runId++;
-        releaseAllHeld();
-        pausedAtMs = 0;
-        seekToMs = -1;
-        state = song == null ? State.EMPTY : State.READY;
-        if (notify) {
-            notifyState();
-            notifyProgress(0);
-            if (reason != null) main.post(() -> listener.onStopped(reason));
-        }
+    public void stop() {
+        Thread old;
+        synchronized (mutex) { playing = false; paused = false; runGeneration++; lastStopUs = positionUs; if (!"Interrompido por erro".equals(playbackState)) playbackState = "Parado"; positionUs = 0; index = 0; mutex.notifyAll(); old = worker; worker = null; }
+        if (old != null) old.interrupt(); pulses.clear();
     }
-
-    private void runLoop(int id, long startMs) {
-        MidiParser.Song s;
-        synchronized (this) { s = this.song; }
-        if (s == null) return;
-
-        int index = lowerBound(s.events, startMs);
-        long anchorSongMs = startMs;
-        long anchorWallMs = SystemClock.elapsedRealtime();
-        float anchorSpeed;
-        synchronized (this) { anchorSpeed = this.speed; }
-        long lastProgressWall = 0;
-
-        while (id == runId) {
-            long jump;
-            float currentSpeed;
-            synchronized (this) {
-                jump = seekToMs;
-                seekToMs = -1;
-                currentSpeed = this.speed;
-            }
-            if (jump >= 0) {
-                releaseAllHeld();
-                anchorSongMs = jump;
-                anchorWallMs = SystemClock.elapsedRealtime();
-                anchorSpeed = currentSpeed;
-                index = lowerBound(s.events, jump);
-                notifyProgress(jump);
-            } else if (currentSpeed != anchorSpeed) {
-                long now = SystemClock.elapsedRealtime();
-                anchorSongMs += (long)((now - anchorWallMs) * anchorSpeed);
-                anchorWallMs = now;
-                anchorSpeed = currentSpeed;
-            }
-
-            long now = SystemClock.elapsedRealtime();
-            long songPos = anchorSongMs + (long)((now - anchorWallMs) * anchorSpeed);
-
-            while (index < s.events.size() && s.events.get(index).timeMs <= songPos) {
-                if (id != runId) return;
-                MidiParser.Event ev = s.events.get(index++);
-                if (!dispatch(ev)) {
-                    stopInternal("Shizuku desconectado durante a execução", true);
-                    return;
+    private void runPlayer(long generation) {
+        boolean completed = false;
+        try {
+            while (playing && generation == runGeneration) {
+                MidiParser.Event event = null; long sleepMs = 5;
+                synchronized (mutex) {
+                    if (!playing || generation != runGeneration) break;
+                    if (paused) { try { mutex.wait(150); } catch (InterruptedException ignored) { break; } continue; }
+                    long now = clockPositionLocked(); positionUs = Math.max(0, Math.min(durationUs(), now));
+                    if (index < song.events.size()) { MidiParser.Event next = song.events.get(index); if (next.us <= now) { event = next; index++; } else { sleepMs = Math.max(1, Math.min(12, (long)((next.us - now) / (1000.0 * speed)))); } }
+                    else if (now >= durationUs()) { completed = true; break; }
                 }
+                if (event == null) { try { Thread.sleep(sleepMs); } catch (InterruptedException ignored) { break; } continue; }
+                if (!playing || paused || generation != runGeneration) continue;
+                if (event.pedal) { if (sustain && !bridge.trySend(KeyEvent.KEYCODE_SPACE, event.down, false)) lastWarning = "Pedal ignorado em " + pretty(positionUs); continue; }
+                PianoLayout.Stroke key = stroke(event.note); if (key == null) continue;
+                if (event.down) requestedKeyDowns++;
+                int effectiveCode = key.ctrl ? (key.code + 1000) : key.code;
+                boolean accepted = tapMode ? (!event.down || pulses.tap(effectiveCode, key.shift, tapDurationMs)) : bridge.trySend(effectiveCode, event.down, key.shift);
+                if (event.down) { if (accepted) deliveredKeyDowns++; else { skippedKeyDowns++; lastWarning = "Acorde denso parcial em " + pretty(positionUs); } }
             }
-
-            synchronized (this) { pausedAtMs = Math.min(s.durationMs, songPos); }
-            if (now - lastProgressWall >= 200) {
-                lastProgressWall = now;
-                notifyProgress(songPos);
-            }
-
-            if (index >= s.events.size() && songPos >= s.durationMs) {
-                stopInternal(null, true);
-                return;
-            }
-
-            long nextSongMs = index < s.events.size() ? s.events.get(index).timeMs : s.durationMs;
-            long waitWall = (long)((nextSongMs - songPos) / anchorSpeed);
-            if (waitWall > 20) waitWall = 20;
-            if (waitWall > 1) SystemClock.sleep(waitWall);
+        } catch (Exception failure) { if (generation == runGeneration) { lastStopUs = positionUs; playbackState = "Interrompido por erro"; error = "Parado em " + pretty(positionUs) + ": " + failure.getMessage(); } }
+        finally {
+            boolean current; synchronized (mutex) { current = generation == runGeneration; if (current) { playing = false; paused = false; positionUs = Math.min(durationUs(), positionUs); lastStopUs = positionUs; if (!"Interrompido por erro".equals(playbackState)) playbackState = completed ? "Concluído" : "Parado"; worker = null; } }
+            if (current) pulses.clear();
         }
     }
-
-    private boolean dispatch(MidiParser.Event ev) {
-        if (ev.type == MidiParser.Event.Type.SUSTAIN) {
-            boolean useSustain;
-            synchronized (this) { useSustain = this.sustain; }
-            if (!useSustain) return true;
-            return bridge.sendKey(KeyEvent.KEYCODE_SPACE, ev.sustainDown, false);
-        }
-
-        PianoLayout l;
-        boolean f;
-        boolean tap;
-        int holdMs;
-        synchronized (this) {
-            l = this.layout;
-            f = this.fold;
-            tap = this.tapMode;
-            holdMs = this.tapHoldMs;
-        }
-        PianoLayout.Stroke stroke = l.forNote(ev.note, f);
-        if (stroke == null) return true;
-
-        int effectiveCode = stroke.ctrl ? (stroke.code + 1000) : stroke.code;
-
-        if (tap) {
-            if (ev.type != MidiParser.Event.Type.NOTE_ON) return true;
-            if (!bridge.sendKey(effectiveCode, true, stroke.shift)) return false;
-            SystemClock.sleep(holdMs);
-            return bridge.sendKey(effectiveCode, false, stroke.shift);
-        }
-
-        boolean down = ev.type == MidiParser.Event.Type.NOTE_ON;
-        synchronized (lock) {
-            StrokeKey existing = held.get(ev.note);
-            if (down) {
-                if (existing != null) {
-                    existing.refs++;
-                    return true;
-                }
-                held.put(ev.note, new StrokeKey(effectiveCode, stroke.shift));
-                return bridge.sendKey(effectiveCode, true, stroke.shift);
-            } else {
-                if (existing == null) return true;
-                if (--existing.refs > 0) return true;
-                held.remove(ev.note);
-                return bridge.sendKey(existing.effectiveCode, false, existing.shift);
-            }
-        }
-    }
-
-    private void releaseAllHeld() {
-        List<StrokeKey> toRelease;
-        synchronized (lock) {
-            toRelease = new ArrayList<>(held.values());
-            held.clear();
-        }
-        for (StrokeKey k : toRelease) bridge.sendKey(k.effectiveCode, false, k.shift);
-        bridge.sendKey(KeyEvent.KEYCODE_SPACE, false, false);
-    }
-
-    private static int lowerBound(List<MidiParser.Event> events, long targetMs) {
-        int lo = 0, hi = events.size();
-        while (lo < hi) {
-            int mid = (lo + hi) >>> 1;
-            if (events.get(mid).timeMs < targetMs) lo = mid + 1;
-            else hi = mid;
-        }
-        return lo;
-    }
-
-    private void notifyState() {
-        State s; String t;
-        synchronized (this) { s = state; t = getTitle(); }
-        main.post(() -> listener.onStateChanged(s, t));
-    }
-
-    private void notifyProgress(long pos) {
-        long dur = getDurationMs();
-        main.post(() -> listener.onProgress(Math.min(dur, Math.max(0, pos)), dur));
-    }
+    public static String pretty(long micros) { long seconds = micros / 1_000_000L; return String.format(java.util.Locale.US, "%d:%02d", seconds / 60, seconds % 60); }
 }
